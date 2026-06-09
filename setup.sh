@@ -1,6 +1,10 @@
 #!/bin/bash
 set -euo pipefail
 
+LOG_FILE="/var/log/vpn-setup.log"
+exec > >(tee -a "$LOG_FILE") 2>&1
+echo "=== $(date) ==="
+
 # =============================================================================
 #  IKEv2/IPsec VPN setup (StrongSwan + Let's Encrypt)
 #  Ubuntu 22.04 / 24.04
@@ -45,7 +49,8 @@ read -rp "First VPN username: " FIRST_USER
 read -rsp "Password for '${FIRST_USER}' (leave blank to auto-generate): " FIRST_PASS
 echo ""
 if [[ -z "$FIRST_PASS" ]]; then
-  FIRST_PASS=$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 12)
+  # || true: head exits early → tr receives SIGPIPE → exit code 141 under set -euo pipefail
+  FIRST_PASS=$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 12 || true)
   echo -e "  Generated password: ${BOLD}${FIRST_PASS}${NC}"
 fi
 
@@ -69,24 +74,38 @@ if ! grep -qiE 'ubuntu' /etc/os-release 2>/dev/null; then
   warn "Not Ubuntu — script is untested on other distributions"
 fi
 
-# Port 80 must be free for certbot --standalone
-if ss -tlnp | grep -q ':80 '; then
-  error "Port 80 is in use. Stop the process and retry.
+LE_DIR="/etc/letsencrypt/live/${VPN_DOMAIN}"
+
+if [[ ! -d "$LE_DIR" ]]; then
+  # Only check port 80 if a new certificate needs to be obtained
+  if ss -tlnp | grep -qE ':80\b'; then
+    error "Port 80 is in use. Stop the process and retry.
   Check: ss -tlnp | grep ':80'"
+  fi
+
+  # Warn if domain does not resolve to this server's IP
+  SERVER_IP=$(curl -4 -s --max-time 5 https://api.ipify.org 2>/dev/null || true)
+  DOMAIN_IP=$(getent hosts "$VPN_DOMAIN" | awk '{print $1}' || true)
+  if [[ -n "$SERVER_IP" && -n "$DOMAIN_IP" && "$SERVER_IP" != "$DOMAIN_IP" ]]; then
+    warn "Domain ${VPN_DOMAIN} resolves to ${DOMAIN_IP}, but this server's IP is ${SERVER_IP}"
+    warn "Let's Encrypt will fail unless DNS points to this server"
+    if [[ ! -t 0 ]]; then
+      error "Non-interactive mode with DNS mismatch — aborting. Fix DNS and retry."
+    fi
+    read -rp "Continue anyway? [y/N] " CONFIRM
+    [[ "$CONFIRM" =~ ^[Yy]$ ]] || exit 1
+  fi
 fi
 
-# Warn if domain does not resolve to this server's IP
-SERVER_IP=$(curl -4 -s --max-time 5 https://api.ipify.org 2>/dev/null || true)
-DOMAIN_IP=$(getent hosts "$VPN_DOMAIN" | awk '{print $1}' || true)
-if [[ -n "$SERVER_IP" && -n "$DOMAIN_IP" && "$SERVER_IP" != "$DOMAIN_IP" ]]; then
-  warn "Domain ${VPN_DOMAIN} resolves to ${DOMAIN_IP}, but this server's IP is ${SERVER_IP}"
-  warn "Let's Encrypt will fail unless DNS points to this server"
-  if [[ ! -t 0 ]]; then
-    error "Non-interactive mode with DNS mismatch — aborting. Fix DNS and retry."
-  fi
-  read -rp "Continue anyway? [y/N] " CONFIRM
-  [[ "$CONFIRM" =~ ^[Yy]$ ]] || exit 1
+# Detect whether this is a fresh install or a re-run/update
+IS_UPDATE=false
+if systemctl cat strongswan-starter.service &>/dev/null; then
+  _SVC="strongswan-starter"
+else
+  _SVC="strongswan"
 fi
+systemctl is-active --quiet "$_SVC" 2>/dev/null && IS_UPDATE=true
+unset _SVC
 
 info "Checks passed"
 
@@ -114,8 +133,6 @@ info "Packages installed"
 # =============================================================================
 section "Obtaining Let's Encrypt certificate"
 
-LE_DIR="/etc/letsencrypt/live/${VPN_DOMAIN}"
-
 if [[ -d "$LE_DIR" ]]; then
   warn "Certificate for ${VPN_DOMAIN} already exists — skipping certbot"
 else
@@ -130,7 +147,7 @@ else
   info "Certificate obtained (RSA, ISRG Root X1 chain)"
 fi
 
-# Deploy hook: splits chain.pem into separate files and restarts StrongSwan.
+# Deploy hook: splits chain.pem into separate files and reloads StrongSwan.
 # StrongSwan reads only the FIRST certificate from a multi-cert PEM file, so the
 # Let's Encrypt Gen Y chain (YR2 + cross-signed Root YR) must be stored as
 # individual files in cacerts/. Without this, Ubuntu clients fail with
@@ -146,7 +163,7 @@ CHAIN="$LINEAGE/chain.pem"
 CADIR="/etc/ipsec.d/cacerts"
 rm -f "$CADIR"/issuer-*.pem "$CADIR/chain.pem"
 csplit -z -f "$CADIR/issuer-" -b "%d.pem" "$CHAIN" '/-----BEGIN CERTIFICATE-----/' '{*}'
-systemctl restart strongswan-starter 2>/dev/null || systemctl restart strongswan 2>/dev/null || true
+ipsec rereadall 2>/dev/null || true
 EOF
 chmod +x /etc/letsencrypt/renewal-hooks/deploy/split-chain-for-strongswan.sh
 
@@ -188,12 +205,12 @@ VPN_DNS_CONF=$(echo "$VPN_DNS" | sed 's/,/, /g')
 
 cat > /etc/ipsec.conf <<EOF
 config setup
-  strictcrlpolicy=yes
+  strictcrlpolicy=no
   uniqueids=never
 
 conn shared
-  ike=aes256-sha256-modp1024,aes256-sha256-modp2048,aes256-sha384-modp2048,aes256-sha512-modp2048,aes256gcm128-sha256-modp2048,aes256gcm128-sha384-modp2048,aes256gcm128-sha512-modp2048
-  esp=aes256-sha256-modp1024,aes256-sha256-modp2048,aes256-sha384-modp2048,aes256-sha512-modp2048,aes256gcm128-sha256-modp2048,aes256gcm128-sha384-modp2048,aes256gcm128-sha512-modp2048
+  ike=aes256-sha256-modp2048,aes256-sha384-modp2048,aes256-sha512-modp2048,aes256gcm128-sha256-modp2048,aes256gcm128-sha384-modp2048,aes256gcm128-sha512-modp2048,aes256-sha256-modp1024,aes256-sha1-modp1024,aes128-sha256-modp1024,aes128-sha1-modp1024
+  esp=aes256-sha256,aes256-sha1,aes128-sha256,aes128-sha1,aes256-sha256-modp2048,aes256gcm128-sha256-modp2048
 
 conn ikev2-vpn
   also=shared
@@ -227,21 +244,37 @@ info "ipsec.conf written"
 # =============================================================================
 section "Configuring VPN users (ipsec.secrets)"
 
-cat > /etc/ipsec.secrets <<EOF
+SECRETS_CREATED=false
+if [[ ! -f /etc/ipsec.secrets ]]; then
+  cat > /etc/ipsec.secrets <<EOF
 # IKEv2 VPN — private key (filename relative to /etc/ipsec.d/private/)
 ${VPN_DOMAIN} : RSA "privkey.pem"
 
 # VPN users (EAP-MSCHAPv2)
 EOF
 
-for USER_ENTRY in "${VPN_USERS[@]}"; do
-  VPN_USER="${USER_ENTRY%%:*}"
-  VPN_PASS="${USER_ENTRY#*:}"
-  printf '%s : EAP "%s"\n' "$VPN_USER" "$VPN_PASS" >> /etc/ipsec.secrets
-done
+  for USER_ENTRY in "${VPN_USERS[@]}"; do
+    VPN_USER="${USER_ENTRY%%:*}"
+    VPN_PASS="${USER_ENTRY#*:}"
+    if [[ "$VPN_PASS" == *'"'* ]]; then
+      error "Password for user '${VPN_USER}' contains '\"' — not allowed in ipsec.secrets"
+    fi
+    printf '%s : EAP "%s"\n' "$VPN_USER" "$VPN_PASS" >> /etc/ipsec.secrets
+  done
 
-chmod 600 /etc/ipsec.secrets
-info "Created ${#VPN_USERS[@]} user(s)"
+  chmod 600 /etc/ipsec.secrets
+  SECRETS_CREATED=true
+  info "Created users file with user '${FIRST_USER}'"
+else
+  # Ensure the RSA key line is present (certificate may have changed)
+  if ! grep -qF "${VPN_DOMAIN} : RSA" /etc/ipsec.secrets; then
+    printf '%s : RSA "privkey.pem"\n\n' "${VPN_DOMAIN}" | cat - /etc/ipsec.secrets > /tmp/ipsec.secrets.tmp
+    mv /tmp/ipsec.secrets.tmp /etc/ipsec.secrets
+    chmod 600 /etc/ipsec.secrets
+    info "Added RSA key line to existing ipsec.secrets"
+  fi
+  info "Users preserved — manage with: sudo ./manage-users.sh"
+fi
 
 # =============================================================================
 # 7. Network: IP forwarding + iptables
@@ -280,6 +313,8 @@ ipt_add_t nat    POSTROUTING -s "$VPN_SUBNET" -o "$EXT_IFACE" -j MASQUERADE
 ipt_add_t mangle FORWARD -m policy --pol ipsec --dir in \
   -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1350
 
+# iptables-persistent may not be installed on a clean server
+dpkg -s iptables-persistent &>/dev/null || apt-get install -y -qq iptables-persistent
 netfilter-persistent save
 
 info "IP forwarding and iptables configured (interface: ${EXT_IFACE})"
@@ -289,21 +324,42 @@ info "IP forwarding and iptables configured (interface: ${EXT_IFACE})"
 # =============================================================================
 section "Starting StrongSwan"
 
-# Ubuntu 22.04 → strongswan.service, Ubuntu 24.04 → strongswan-starter.service
-if systemctl list-unit-files strongswan.service 2>/dev/null | grep -q strongswan.service; then
-  VPN_SERVICE="strongswan"
-else
+# Ubuntu 24.04 → strongswan-starter.service, Ubuntu 22.04 → strongswan.service
+if systemctl cat strongswan-starter.service &>/dev/null; then
   VPN_SERVICE="strongswan-starter"
+else
+  VPN_SERVICE="strongswan"
 fi
 info "Service name: ${VPN_SERVICE}"
 
+# Drop-in: start StrongSwan only after iptables rules are restored.
+# Without this, StrongSwan can start before MASQUERADE/FORWARD rules
+# are applied by netfilter-persistent on boot, breaking VPN traffic.
+mkdir -p "/etc/systemd/system/${VPN_SERVICE}.service.d"
+cat > "/etc/systemd/system/${VPN_SERVICE}.service.d/iptables.conf" <<EOF
+[Unit]
+After=netfilter-persistent.service
+Wants=netfilter-persistent.service
+
+[Service]
+ExecStartPre=-/usr/sbin/netfilter-persistent reload
+EOF
+systemctl daemon-reload
+info "systemd drop-in: ${VPN_SERVICE} waits for netfilter-persistent"
+
 systemctl enable "$VPN_SERVICE"
-systemctl restart "$VPN_SERVICE"
 
 if systemctl is-active --quiet "$VPN_SERVICE"; then
-  info "StrongSwan started successfully"
+  ipsec reload 2>/dev/null || true
+  ipsec rereadall 2>/dev/null || true
+  info "Configuration reloaded (active connections preserved)"
 else
-  error "StrongSwan failed to start. Check: journalctl -u ${VPN_SERVICE} -n 50"
+  systemctl start "$VPN_SERVICE"
+  if systemctl is-active --quiet "$VPN_SERVICE"; then
+    info "StrongSwan started successfully"
+  else
+    error "StrongSwan failed to start. Check: journalctl -u ${VPN_SERVICE} -n 50"
+  fi
 fi
 
 # =============================================================================
@@ -311,18 +367,27 @@ fi
 # =============================================================================
 echo ""
 echo -e "${BOLD}${GREEN}════════════════════════════════════════════════════════${NC}"
-echo -e "${BOLD}${GREEN}  VPN server is ready!${NC}"
+if [[ "$IS_UPDATE" == true ]]; then
+  echo -e "${BOLD}${GREEN}  VPN configuration updated successfully!${NC}"
+else
+  echo -e "${BOLD}${GREEN}  VPN server is ready!${NC}"
+fi
 echo -e "${BOLD}${GREEN}════════════════════════════════════════════════════════${NC}"
 echo ""
 echo -e "${BOLD}Server:${NC}  ${VPN_DOMAIN}"
 echo -e "${BOLD}Type:${NC}    IKEv2/IPsec EAP-MSCHAPv2"
 echo ""
-echo -e "${BOLD}Users created:${NC}"
-for USER_ENTRY in "${VPN_USERS[@]}"; do
-  VPN_USER="${USER_ENTRY%%:*}"
-  VPN_PASS="${USER_ENTRY#*:}"
-  echo -e "  • ${VPN_USER}  /  ${VPN_PASS}"
-done
+if [[ "$SECRETS_CREATED" == true ]]; then
+  echo -e "${BOLD}Users created:${NC}"
+  for USER_ENTRY in "${VPN_USERS[@]}"; do
+    VPN_USER="${USER_ENTRY%%:*}"
+    VPN_PASS="${USER_ENTRY#*:}"
+    echo -e "  • ${VPN_USER}  /  ${VPN_PASS}"
+  done
+else
+  echo -e "${BOLD}Users:${NC} preserved — no changes"
+  echo -e "  List:  sudo ./manage-users.sh list"
+fi
 echo ""
 echo -e "${BOLD}${CYAN}── Client setup ────────────────────────────────────────${NC}"
 echo ""
